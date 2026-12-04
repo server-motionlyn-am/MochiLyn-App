@@ -1,0 +1,78 @@
+name: Build MochiLyn App (APK)
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Mode 1: repo berisi proyek lengkap (ada settings.gradle di root).
+      # Mode 2 (praktis dari HP): repo cuma berisi 1 file .zip proyek + workflow ini -> zip dibongkar otomatis.
+      - name: Cari folder proyek
+        id: proj
+        run: |
+          if [ -f settings.gradle ]; then
+            ROOT="."
+          else
+            ZIP=$(ls -1 *.zip 2>/dev/null | head -n1 || true)
+            if [ -z "$ZIP" ]; then echo "::error::Tidak ada settings.gradle maupun file .zip proyek di root repo"; exit 1; fi
+            rm -rf _src && mkdir _src && unzip -q "$ZIP" -d _src
+            SG=$(find _src -name settings.gradle | head -n1)
+            if [ -z "$SG" ]; then echo "::error::settings.gradle tidak ditemukan di dalam $ZIP"; exit 1; fi
+            ROOT=$(dirname "$SG")
+          fi
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "Folder proyek: $ROOT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build APK (release, sudah ditandatangani)
+        working-directory: ${{ steps.proj.outputs.root }}
+        run: gradle --no-daemon --stacktrace assembleRelease
+
+      - name: Siapkan file APK
+        id: apk
+        run: |
+          ROOT="${{ steps.proj.outputs.root }}"
+          VER=$(grep -oP "versionName\s+'\K[^']+" "$ROOT/app/build.gradle" | head -n1)
+          mkdir -p dist
+          cp "$ROOT/app/build/outputs/apk/release/app-release.apk" "dist/MochiLynApp-$VER.apk"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MochiLynApp-${{ steps.apk.outputs.ver }}
+          path: dist/*.apk
+
+      # APK juga dipasang di halaman Releases supaya gampang diunduh langsung dari HP.
+      - name: Publikasikan ke Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.apk.outputs.ver }}"
+          FILE="dist/MochiLynApp-${{ steps.apk.outputs.ver }}.apk"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$FILE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "MochiLyn App ${{ steps.apk.outputs.ver }}" \
+              --notes "APK MochiLyn App ${{ steps.apk.outputs.ver }} (package mochilynapp.com)."
+          fi
