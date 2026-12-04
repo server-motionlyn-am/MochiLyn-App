@@ -9,16 +9,16 @@ on:
 permissions:
   contents: write
 
+env:
+  GRADLE_VERSION: '8.10.2'
+
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      # Cari proyek di mana pun posisinya:
-      #  1) ada settings.gradle (di root atau di subfolder, mis. MochiLynApp/)
-      #  2) kalau tidak ada, cari file .zip proyek lalu bongkar otomatis
       - name: Cari folder proyek
         id: proj
         shell: bash
@@ -30,9 +30,7 @@ jobs:
           else
             ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' | head -n1 || true)
             if [ -z "$ZIP" ]; then
-              echo "::error::Tidak ada settings.gradle maupun file .zip proyek di repo"
-              ls -la
-              exit 1
+              echo "::error::Tidak ada settings.gradle maupun file .zip proyek di repo"; ls -la; exit 1
             fi
             echo "Membongkar $ZIP"
             rm -rf _src && mkdir _src && unzip -q "$ZIP" -d _src
@@ -43,8 +41,8 @@ jobs:
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           echo "Folder proyek: $ROOT"
 
-      # Cek cepat: file penting ada, keystore tidak rusak, nama resource valid.
       - name: Pemeriksaan awal
+        id: check
         working-directory: ${{ steps.proj.outputs.root }}
         shell: bash
         run: |
@@ -58,14 +56,11 @@ jobs:
                    app/src/main/res/raw/ml_inject.js web/index.html; do
             if [ -e "$f" ]; then echo "ok    $f"; else echo "::error::File HILANG: $f"; bad=1; fi
           done
-          # buang file sampah tersembunyi di folder res (mis. .gj)
           find app/src/main/res -type f -name '.*' -print -delete || true
-          # nama file resource hanya boleh huruf kecil, angka, underscore
           while IFS= read -r f; do
             b=$(basename "$f"); n="${b%%.*}"
             if ! printf '%s' "$n" | grep -Eq '^[a-z0-9_]+$'; then echo "::error::Nama resource tidak valid: $f"; bad=1; fi
           done < <(find app/src/main/res -type f)
-          # keystore
           if [ -f app/mochilyn.jks ]; then
             PW=$(grep -oP "storePassword\s+'\K[^']+" app/build.gradle | head -n1 || true)
             if keytool -list -keystore app/mochilyn.jks -storepass "$PW" >/dev/null 2>&1; then
@@ -76,36 +71,71 @@ jobs:
           fi
           [ "$bad" = 0 ] || exit 1
 
-      - uses: actions/setup-java@v4
+      - name: Pasang Java 17
+        id: java
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      # Android SDK sudah ada di runner GitHub; di sini cuma menerima lisensi + memastikan platform 35.
+      - name: Siapkan Android SDK
+        id: sdk
+        working-directory: ${{ steps.proj.outputs.root }}
+        shell: bash
+        run: |
+          set -u
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK"
+          [ -d "$SDK" ] || { echo "::error::Folder Android SDK tidak ada di runner: $SDK"; exit 1; }
+          SDKM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1 || true)
+          [ -n "$SDKM" ] || { echo "::error::sdkmanager tidak ditemukan di $SDK/cmdline-tools"; ls "$SDK"; exit 1; }
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" 2>&1 | tail -n 5 || true
+          echo "sdk.dir=$SDK" > local.properties
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          ls "$SDK/platforms"
 
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.10.2'
+      - name: Pasang Gradle
+        id: gradle
+        shell: bash
+        run: |
+          set -eu
+          curl -fsSL --retry 5 --retry-delay 3 -o /tmp/gradle.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+          unzip -q /tmp/gradle.zip -d "$HOME"
+          echo "$HOME/gradle-${GRADLE_VERSION}/bin" >> "$GITHUB_PATH"
+          "$HOME/gradle-${GRADLE_VERSION}/bin/gradle" --version | head -n 8
 
       - name: Build APK (release, sudah ditandatangani)
+        id: build
         working-directory: ${{ steps.proj.outputs.root }}
         shell: bash
         run: |
           set -o pipefail
           gradle --no-daemon --stacktrace assembleRelease 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-      # Kalau gagal: tampilkan penyebabnya langsung di halaman run (bagian Summary).
-      - name: Ringkasan penyebab gagal
+      - name: Laporan kalau gagal
         if: failure()
         shell: bash
         run: |
           {
-            echo '### Penyebab gagal (cuplikan log)'
+            echo '### Status tiap langkah'
+            echo '| Langkah | Hasil |'
+            echo '|---|---|'
+            echo '| Cari folder proyek | ${{ steps.proj.outcome }} |'
+            echo '| Pemeriksaan awal | ${{ steps.check.outcome }} |'
+            echo '| Pasang Java | ${{ steps.java.outcome }} |'
+            echo '| Siapkan Android SDK | ${{ steps.sdk.outcome }} |'
+            echo '| Pasang Gradle | ${{ steps.gradle.outcome }} |'
+            echo '| Build APK | ${{ steps.build.outcome }} |'
+            echo
+            echo '### Cuplikan error build'
             echo '```'
             if [ -f build.log ]; then
               grep -n -E "error:|What went wrong|Caused by|Execution failed|AAPT|FAILED|Could not" -A4 build.log | head -80 || true
             else
-              echo "Gagal sebelum tahap build. Buka langkah yang merah di atas."
+              echo "Build belum jalan: lihat baris yang bukan 'success' di tabel atas."
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -133,7 +163,6 @@ jobs:
           name: MochiLynApp-${{ steps.apk.outputs.ver }}
           path: dist/*.apk
 
-      # APK juga dipasang di halaman Releases supaya gampang diunduh langsung dari HP.
       - name: Publikasikan ke Releases
         env:
           GH_TOKEN: ${{ github.token }}
