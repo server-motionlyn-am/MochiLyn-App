@@ -345,7 +345,7 @@ public class MainActivity extends Activity {
             customCb = cb;
             root.addView(v, new FrameLayout.LayoutParams(MATCH, MATCH));
             web.setVisibility(View.GONE);
-            setImmersive(true);
+            applyImmersive(true);
         }
 
         @Override
@@ -354,7 +354,7 @@ public class MainActivity extends Activity {
             root.removeView(customView);
             customView = null;
             web.setVisibility(View.VISIBLE);
-            setImmersive(false);
+            applyImmersive(false);
             if (customCb != null) customCb.onCustomViewHidden();
             customCb = null;
         }
@@ -427,7 +427,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void setImmersive(boolean on) {
+    private void applyImmersive(boolean on) {
         View dv = getWindow().getDecorView();
         if (on) {
             dv.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
