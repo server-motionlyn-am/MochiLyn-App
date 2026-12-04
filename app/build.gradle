@@ -1,0 +1,55 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'mochilynapp.com'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'mochilynapp.com'
+        minSdk 24
+        targetSdk 34
+        versionCode 902
+        versionName '0.9.2'
+    }
+
+    // Keystore tetap supaya setiap build punya tanda tangan yang sama (bisa update tanpa uninstall).
+    signingConfigs {
+        release {
+            storeFile file('mochilyn.jks')
+            storePassword 'WUdy0tbd6RyJW7rWV4Ph'
+            keyAlias 'mochilyn'
+            keyPassword 'WUdy0tbd6RyJW7rWV4Ph'
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+            shrinkResources false
+        }
+    }
+
+    // Isi folder web/ (file situs) dibundel langsung ke dalam APK.
+    sourceSets {
+        main {
+            assets.srcDirs = ['../web']
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.1'
+}
