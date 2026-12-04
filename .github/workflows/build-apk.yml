@@ -2,6 +2,8 @@ name: Build MochiLyn App (APK)
 
 on:
   push:
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
 
 permissions:
@@ -14,23 +16,65 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Mode 1: repo berisi proyek lengkap (ada settings.gradle di root).
-      # Mode 2 (praktis dari HP): repo cuma berisi 1 file .zip proyek + workflow ini -> zip dibongkar otomatis.
+      # Cari proyek di mana pun posisinya:
+      #  1) ada settings.gradle (di root atau di subfolder, mis. MochiLynApp/)
+      #  2) kalau tidak ada, cari file .zip proyek lalu bongkar otomatis
       - name: Cari folder proyek
         id: proj
+        shell: bash
         run: |
-          if [ -f settings.gradle ]; then
-            ROOT="."
+          set -eu
+          SG=$(find . -maxdepth 3 -name settings.gradle -not -path './_src/*' -not -path './.git/*' | head -n1 || true)
+          if [ -n "$SG" ]; then
+            ROOT=$(dirname "$SG")
           else
-            ZIP=$(ls -1 *.zip 2>/dev/null | head -n1 || true)
-            if [ -z "$ZIP" ]; then echo "::error::Tidak ada settings.gradle maupun file .zip proyek di root repo"; exit 1; fi
+            ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' | head -n1 || true)
+            if [ -z "$ZIP" ]; then
+              echo "::error::Tidak ada settings.gradle maupun file .zip proyek di repo"
+              ls -la
+              exit 1
+            fi
+            echo "Membongkar $ZIP"
             rm -rf _src && mkdir _src && unzip -q "$ZIP" -d _src
-            SG=$(find _src -name settings.gradle | head -n1)
+            SG=$(find _src -name settings.gradle | head -n1 || true)
             if [ -z "$SG" ]; then echo "::error::settings.gradle tidak ditemukan di dalam $ZIP"; exit 1; fi
             ROOT=$(dirname "$SG")
           fi
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           echo "Folder proyek: $ROOT"
+
+      # Cek cepat: file penting ada, keystore tidak rusak, nama resource valid.
+      - name: Pemeriksaan awal
+        working-directory: ${{ steps.proj.outputs.root }}
+        shell: bash
+        run: |
+          set -u
+          bad=0
+          for f in settings.gradle build.gradle app/build.gradle app/mochilyn.jks \
+                   app/src/main/AndroidManifest.xml \
+                   app/src/main/java/mochilynapp/com/MainActivity.java \
+                   app/src/main/java/mochilynapp/com/SiteUpdater.java \
+                   app/src/main/java/mochilynapp/com/FileSaver.java \
+                   app/src/main/res/raw/ml_inject.js web/index.html; do
+            if [ -e "$f" ]; then echo "ok    $f"; else echo "::error::File HILANG: $f"; bad=1; fi
+          done
+          # buang file sampah tersembunyi di folder res (mis. .gj)
+          find app/src/main/res -type f -name '.*' -print -delete || true
+          # nama file resource hanya boleh huruf kecil, angka, underscore
+          while IFS= read -r f; do
+            b=$(basename "$f"); n="${b%%.*}"
+            if ! printf '%s' "$n" | grep -Eq '^[a-z0-9_]+$'; then echo "::error::Nama resource tidak valid: $f"; bad=1; fi
+          done < <(find app/src/main/res -type f)
+          # keystore
+          if [ -f app/mochilyn.jks ]; then
+            PW=$(grep -oP "storePassword\s+'\K[^']+" app/build.gradle | head -n1 || true)
+            if keytool -list -keystore app/mochilyn.jks -storepass "$PW" >/dev/null 2>&1; then
+              echo "ok    keystore bisa dibuka"
+            else
+              echo "::error::mochilyn.jks rusak / password tidak cocok (upload ulang file .jks apa adanya)"; bad=1
+            fi
+          fi
+          [ "$bad" = 0 ] || exit 1
 
       - uses: actions/setup-java@v4
         with:
@@ -45,10 +89,37 @@ jobs:
 
       - name: Build APK (release, sudah ditandatangani)
         working-directory: ${{ steps.proj.outputs.root }}
-        run: gradle --no-daemon --stacktrace assembleRelease
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle --no-daemon --stacktrace assembleRelease 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      # Kalau gagal: tampilkan penyebabnya langsung di halaman run (bagian Summary).
+      - name: Ringkasan penyebab gagal
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo '### Penyebab gagal (cuplikan log)'
+            echo '```'
+            if [ -f build.log ]; then
+              grep -n -E "error:|What went wrong|Caused by|Execution failed|AAPT|FAILED|Could not" -A4 build.log | head -80 || true
+            else
+              echo "Gagal sebelum tahap build. Buka langkah yang merah di atas."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
 
       - name: Siapkan file APK
         id: apk
+        shell: bash
         run: |
           ROOT="${{ steps.proj.outputs.root }}"
           VER=$(grep -oP "versionName\s+'\K[^']+" "$ROOT/app/build.gradle" | head -n1)
